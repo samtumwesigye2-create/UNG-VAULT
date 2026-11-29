@@ -73,19 +73,35 @@ def principal_from_authorization(authorization: str) -> Principal:
     if not authorization or not authorization.lower().startswith("bearer "):
         raise HTTPException(401, "Missing JANUS bearer token")
     claims = _introspect(authorization)
-    roles = set(map(str, claims.get("roles", [])))
     permissions = set(map(str, claims.get("permissions", [])))
 
-    clearance = "public"
-    for role, level in ROLE_CLEARANCE.items():
-        if role in roles and CLEARANCE[level] > CLEARANCE[clearance]:
-            clearance = level
+    # Clearance is an explicit JANUS grant, never inferred from a broad role.
+    # Accept either the canonical clearance claim or a matching permission.
+    clearance = str(claims.get("clearance") or "").strip().lower()
+    granted_clearances = {
+        item.split(":", 2)[2].lower()
+        for item in permissions
+        if item.startswith("vault:clearance:") and item.count(":") == 2
+    }
+    if not clearance:
+        clearance = max(granted_clearances, key=lambda level: CLEARANCE.get(level, -1), default="public")
+    if clearance not in CLEARANCE:
+        raise HTTPException(403, "JANUS principal has an invalid clearance grant")
+    if clearance != "public" and clearance not in granted_clearances and claims.get("clearance") is None:
+        raise HTTPException(403, "JANUS clearance must be explicitly granted")
 
-    compartments = {p.split(":", 2)[2] for p in permissions if p.startswith("vault:compartment:") and p.count(":") >= 2}
-    if "platform-admin" in roles:
+    compartments = {
+        p.split(":", 2)[2]
+        for p in permissions
+        if p.startswith("vault:compartment:") and p.count(":") >= 2
+    }
+    if "vault:compartment:*" in permissions:
         compartments.add("*")
 
-    return Principal(str(claims.get("id", "")), clearance, frozenset(compartments), claims)
+    subject = str(claims.get("id") or claims.get("sub") or "").strip()
+    if not subject:
+        raise HTTPException(401, "JANUS principal has no stable subject")
+    return Principal(subject, clearance, frozenset(compartments), claims)
 
 
 def require_principal(authorization: str = Header(None)) -> Principal:
